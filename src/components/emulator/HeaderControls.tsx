@@ -18,7 +18,7 @@ export function HeaderControls() {
           <Button
             size="sm"
             variant="ghost"
-            onClick={() => ocppService.sendBootNotification()}
+            onClick={() => ocppService.sendBoot()}
             className="h-8 gap-1.5 text-t-secondary hover:text-white hover:bg-surface-hover text-xs hidden sm:flex"
           >
             <RefreshCw className="h-3.5 w-3.5 text-blue-400" />

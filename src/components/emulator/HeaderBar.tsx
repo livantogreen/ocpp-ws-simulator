@@ -12,6 +12,7 @@ import { HugeiconsIcon } from "@hugeicons/react";
 import {
   Blocks,
   BookOpen,
+  ChevronDown,
   EllipsisVertical,
   ExternalLink,
   Globe,
@@ -41,6 +42,9 @@ import {
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import {
@@ -50,6 +54,7 @@ import {
 } from "@/components/ui/tooltip";
 import { BREAKPOINT, useMediaQuery } from "@/hooks/use-media-query";
 import { useActiveCharger } from "@/hooks/useActiveCharger";
+import { BOOT_REASONS, type BootReason } from "@/lib/bootReasons";
 import { cn } from "@/lib/utils";
 import type { ConnectionStatus, EmulatorConfig } from "@/store/emulatorStore";
 import { IconButton, OptionSelect } from "./kit";
@@ -115,6 +120,47 @@ function ToolButton({
   );
 }
 
+/* ── BootNotification menu ── */
+
+/** One item per boot reason; "Triggered" sends, every other one reboots. */
+function RebootReasonItems({
+  onReboot,
+}: {
+  onReboot: (reason: BootReason) => void;
+}) {
+  return BOOT_REASONS.map((r) => (
+    <DropdownMenuItem
+      key={r.value}
+      onClick={() => onReboot(r.value)}
+      className="flex-col items-start gap-0"
+    >
+      <span className="font-medium">{r.label}</span>
+      <span className="text-2xs text-t-muted">{r.hint}</span>
+    </DropdownMenuItem>
+  ));
+}
+
+function BootMenuItems({
+  onSend,
+  onReboot,
+}: {
+  onSend: () => void;
+  onReboot: (reason: BootReason) => void;
+}) {
+  return (
+    <>
+      <DropdownMenuItem onClick={onSend}>
+        <RefreshCw aria-hidden="true" /> Send BootNotification now
+      </DropdownMenuItem>
+      <DropdownMenuSeparator />
+      <DropdownMenuGroup>
+        <DropdownMenuLabel>Reboot with reason</DropdownMenuLabel>
+        <RebootReasonItems onReboot={onReboot} />
+      </DropdownMenuGroup>
+    </>
+  );
+}
+
 /* ── Header ── */
 export function HeaderBar({ onSettingsOpen }: { onSettingsOpen: () => void }) {
   const { status, config, connectedAt, updateConfig, offlineMode } =
@@ -148,7 +194,10 @@ export function HeaderBar({ onSettingsOpen }: { onSettingsOpen: () => void }) {
     fn: (svc: typeof import("@/lib/ocppClient").ocppService) => void,
   ) => import("@/lib/ocppClient").then(({ ocppService }) => fn(ocppService)); // proxy auto-routes to active charger
 
-  const sendBoot = () => runService((s) => s.sendBootNotification());
+  // Version-aware (1.6 vs 2.x payload), no reboot — the old Boot button.
+  const sendBoot = () => runService((s) => s.sendBoot());
+  const bootWith = (reason: BootReason) =>
+    runService((s) => s.rebootWithReason(reason));
   const sendHeartbeat = () => runService((s) => s.sendHeartbeat());
   // Goes through the service so going back online actually replays what
   // was queued while the station was dark.
@@ -274,9 +323,19 @@ export function HeaderBar({ onSettingsOpen }: { onSettingsOpen: () => void }) {
           <div className="flex items-center gap-1">
             {isWide ? (
               <>
-                <Button size="sm" variant="ghost" onClick={sendBoot}>
-                  <RefreshCw aria-hidden="true" /> Boot
-                </Button>
+                <DropdownMenu>
+                  <DropdownMenuTrigger
+                    render={
+                      <Button size="sm" variant="ghost">
+                        <RefreshCw aria-hidden="true" /> Boot
+                        <ChevronDown aria-hidden="true" className="size-3" />
+                      </Button>
+                    }
+                  />
+                  <DropdownMenuContent align="start" className="w-72">
+                    <BootMenuItems onSend={sendBoot} onReboot={bootWith} />
+                  </DropdownMenuContent>
+                </DropdownMenu>
                 <Button size="sm" variant="ghost" onClick={sendHeartbeat}>
                   <Zap aria-hidden="true" /> Heartbeat
                 </Button>
@@ -296,13 +355,18 @@ export function HeaderBar({ onSettingsOpen }: { onSettingsOpen: () => void }) {
               </>
             ) : (
               <>
-                <ToolButton
-                  label="Send BootNotification"
-                  size="icon-sm"
-                  onClick={sendBoot}
-                >
-                  <RefreshCw aria-hidden="true" />
-                </ToolButton>
+                <DropdownMenu>
+                  <DropdownMenuTrigger
+                    render={
+                      <IconButton label="BootNotification" size="icon-sm">
+                        <RefreshCw aria-hidden="true" />
+                      </IconButton>
+                    }
+                  />
+                  <DropdownMenuContent align="start" className="w-72">
+                    <BootMenuItems onSend={sendBoot} onReboot={bootWith} />
+                  </DropdownMenuContent>
+                </DropdownMenu>
                 <ToolButton
                   label="Send Heartbeat"
                   size="icon-sm"
@@ -524,6 +588,14 @@ export function HeaderBar({ onSettingsOpen }: { onSettingsOpen: () => void }) {
                     <DropdownMenuItem onClick={sendBoot}>
                       <RefreshCw aria-hidden="true" /> Send BootNotification
                     </DropdownMenuItem>
+                    <DropdownMenuSub>
+                      <DropdownMenuSubTrigger>
+                        <Power aria-hidden="true" /> Reboot with reason
+                      </DropdownMenuSubTrigger>
+                      <DropdownMenuSubContent className="w-64">
+                        <RebootReasonItems onReboot={bootWith} />
+                      </DropdownMenuSubContent>
+                    </DropdownMenuSub>
                     <DropdownMenuItem onClick={sendHeartbeat}>
                       <Zap aria-hidden="true" /> Send Heartbeat
                     </DropdownMenuItem>

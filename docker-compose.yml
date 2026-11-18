@@ -19,3 +19,15 @@ services:
       - ALLOW_AUTH=${ALLOW_AUTH:-true}
       - MASTER_USERNAME=${MASTER_USERNAME:-TESTING@2001}
       - MASTER_PASSWORD=${MASTER_PASSWORD:-TESTING}
+      # OCPP message logging → ocpp_audit_logs (schema: db/ocpp_audit_logs.sql).
+      # Off unless DB_LOGGING=true. Inside the container "localhost" is the
+      # container itself; host.docker.internal reaches the host's DB.
+      - POSTGRES_HOST=${POSTGRES_DOCKER_HOST:-host.docker.internal}
+      - POSTGRES_PORT=${POSTGRES_PORT:-5433}
+      - POSTGRES_USER=${POSTGRES_USER:-ocpp}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - POSTGRES_DB=${POSTGRES_DB:-csms}
+      - POSTGRES_SSLMODE=${POSTGRES_SSLMODE:-disable}
+      - DB_LOGGING=${DB_LOGGING:-false}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

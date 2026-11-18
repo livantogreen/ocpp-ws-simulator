@@ -4,11 +4,22 @@ import {
   type HandlerContext,
   type CallHandler,
 } from "ocpp-ws-io/browser";
+import type { BootReason } from "./bootReasons";
+import { logAudit } from "./messageLogger";
+import {
+  type AuditCall,
+  locationOf,
+  noReplyStatusOf,
+  resultStatusOf,
+  subActionOf,
+  toAuditVersion,
+} from "./ocppAudit";
 import {
   type ChargingProfile,
   type LocalAuthEntry,
   type ScenarioStep,
   type StationConfigKey,
+  type StopReason,
   sessionSocPct,
   useEmulatorStore,
   type EmulatorConfig,
@@ -51,6 +62,13 @@ class OCPPService {
   /** Pending reboot steps from a Hard Reset. */
   private resetTimers: Timer[] = [];
   private rebooting = false;
+  /** Reason the next connect's BootNotification reports (set by a reboot). */
+  private nextBootReason: BootReason = "PowerUp";
+  /**
+   * Reason of the BootNotification being sent. 1.6 payloads have no reason
+   * field, so the audit log reads it from here.
+   */
+  private lastBootReason: BootReason = "PowerUp";
   /** Locally assigned ids for transactions started while offline. */
   private nextOfflineTransactionId = -1;
 
@@ -287,7 +305,10 @@ class OCPPService {
             },
           },
         });
-        this.sendBootNotification();
+        // PowerUp unless this connect is the end of a simulated reboot.
+        const reason = this.nextBootReason;
+        this.nextBootReason = "PowerUp";
+        this.sendBoot(reason);
       });
 
       this.client.on("error", (err: Event | Error) => {
@@ -372,6 +393,7 @@ class OCPPService {
         },
       );
 
+      this.installDbLogging(config.chargePointId, config.ocppVersion);
       this.installResponseDelay();
       this.registerHandlers();
       await this.client.connect();
@@ -401,10 +423,14 @@ class OCPPService {
     useEmulatorStore.getState().setStatus(this.chargerId, "disconnected");
   }
 
-  /** Hard Reset: drop the connection, then come back up like a real reboot. */
-  private scheduleReboot() {
+  /**
+   * Simulate a reboot: drop the connection, then come back up and send a
+   * BootNotification with `reason`.
+   */
+  private scheduleReboot(reason: BootReason) {
     this.cancelReboot();
     this.rebooting = true;
+    this.nextBootReason = reason;
     this.resetTimers.push(
       setTimeout(async () => {
         await this.disconnect(true);
@@ -422,8 +448,66 @@ class OCPPService {
   /** A manual disconnect cancels a pending reboot instead of racing it. */
   private cancelReboot() {
     this.rebooting = false;
+    this.nextBootReason = "PowerUp";
     this.resetTimers.forEach(clearTimeout);
     this.resetTimers = [];
+  }
+
+  /** Send a BootNotification in the configured OCPP version's format. */
+  sendBoot(reason: BootReason = "PowerUp") {
+    const { config } = getSlotState(this.chargerId);
+    return config.ocppVersion === "ocpp1.6"
+      ? this.sendBootNotification(reason)
+      : this.sendBootNotification201(reason);
+  }
+
+  /**
+   * Boot with a given reason. "Triggered" just sends the BootNotification
+   * (a triggered boot is not a reboot); every other reason simulates a
+   * reboot first.
+   */
+  rebootWithReason(reason: BootReason) {
+    if (reason === "Triggered") return this.sendBoot(reason);
+    this.addSystemLog("Rebooting", { reason });
+    this.scheduleReboot(reason);
+  }
+
+  /**
+   * Reset requested by the CSMS: end running sessions (1.6 HardReset /
+   * SoftReset, 2.x ImmediateReset), then reboot and report RemoteReset.
+   */
+  private async remoteReset(type: "Hard" | "Soft" | "Immediate") {
+    const is16 = getSlotState(this.chargerId).config.ocppVersion === "ocpp1.6";
+    const stopReason: StopReason = type === "Soft" ? "SoftReset" : "HardReset";
+    for (const id of this.activeConnectorIds()) {
+      useEmulatorStore.getState().updateConnector(this.chargerId, id, {
+        stopReason,
+      });
+      if (is16) await this.stopTransaction(id, stopReason);
+      else await this.stopTransaction201(id, "ImmediateReset");
+    }
+    this.scheduleReboot("RemoteReset");
+  }
+
+  /** 2.x Reset OnIdle: reboot once no transaction is running. */
+  private resetWhenIdle() {
+    this.cancelReboot();
+    const check = () => {
+      if (this.activeConnectorIds().length === 0) {
+        this.scheduleReboot("RemoteReset");
+      } else {
+        this.resetTimers.push(setTimeout(check, 2000));
+      }
+    };
+    check();
+  }
+
+  private addSystemLog(action: string, payload: unknown) {
+    useEmulatorStore.getState().addLog(this.chargerId, {
+      direction: "System",
+      action,
+      payload,
+    });
   }
 
   private clearAllTimers() {
@@ -579,6 +663,118 @@ class OCPPService {
     });
   }
 
+  /**
+   * Audit every OCPP exchange to ocpp_audit_logs: the CALL inserts a row and
+   * its CALLRESULT / CALLERROR (or the lack of one) updates that row.
+   */
+  private installDbLogging(stationId: string, protocol: string) {
+    const client = this.client;
+    if (!client) return;
+    const ocppVersion = toAuditVersion(protocol);
+
+    // Open calls by message id, so the reply can update the right row.
+    const openCalls = new Map<string, AuditCall>();
+    // Messages the CSMS asked for via TriggerMessage → when it asked.
+    const triggers = new Map<string, number>();
+    const TRIGGER_WINDOW_MS = 30_000;
+
+    client.use(async (ctx, next) => {
+      if (ctx.type !== "outgoing_call" && ctx.type !== "incoming_call") {
+        return next();
+      }
+      const fromCharger = ctx.type === "outgoing_call";
+
+      let triggered = false;
+      if (fromCharger) {
+        const askedAt = triggers.get(ctx.method);
+        if (askedAt !== undefined) {
+          triggers.delete(ctx.method);
+          triggered = Date.now() - askedAt < TRIGGER_WINDOW_MS;
+        }
+      } else if (
+        ctx.method === "TriggerMessage" ||
+        ctx.method === "ExtendedTriggerMessage"
+      ) {
+        const requested = (ctx.params as { requestedMessage?: unknown })
+          ?.requestedMessage;
+        if (typeof requested === "string") triggers.set(requested, Date.now());
+      }
+
+      const call: AuditCall = {
+        kind: "call",
+        stationId,
+        ocppVersion,
+        direction: fromCharger ? "CS -> CSMS" : "CSMS -> CS",
+        messageId: ctx.messageId,
+        actionName: ctx.method,
+        subActionOrState:
+          // A 1.6 boot payload has no reason; the simulator knows it.
+          fromCharger &&
+          ctx.method === "BootNotification" &&
+          !(ctx.params as { reason?: unknown })?.reason
+            ? this.lastBootReason
+            : subActionOf(ctx.method, ctx.params, triggered),
+        ...locationOf(ctx.params),
+        requestPayload: ctx.params ?? {},
+        createdAt: new Date().toISOString(),
+      };
+      logAudit(call);
+      openCalls.set(ctx.messageId, call);
+      try {
+        return await next();
+      } catch (err) {
+        // Still open → no CALLRESULT/CALLERROR arrived (timeout, disconnect).
+        const open = openCalls.get(ctx.messageId);
+        if (open) {
+          logReply(open, 2, noReplyStatusOf(open.actionName, err), {});
+        }
+        throw err;
+      } finally {
+        openCalls.delete(ctx.messageId);
+      }
+    });
+
+    const logReply = (
+      call: AuditCall,
+      messageTypeId: 2 | 3 | 4,
+      responseStatus: string | null,
+      responsePayload: unknown,
+    ) => {
+      openCalls.delete(call.messageId);
+      const { kind: _kind, requestPayload: _request, ...row } = call;
+      logAudit({
+        ...row,
+        kind: "reply",
+        messageTypeId,
+        responseStatus,
+        responsePayload,
+        updatedAt: new Date().toISOString(),
+      });
+    };
+
+    // Replies in both directions: the library emits these for results it
+    // receives and for results the simulator sends back.
+    client.on("callResult", (f: [number, string, unknown]) => {
+      const call = openCalls.get(f[1]);
+      if (!call) return;
+      logReply(
+        call,
+        3,
+        resultStatusOf(call.actionName, f[2], call.requestPayload),
+        f[2] ?? {},
+      );
+    });
+    client.on("callError", (f: [number, string, string, string, unknown]) => {
+      const call = openCalls.get(f[1]);
+      if (!call) return;
+      logReply(call, 4, f[2] || null, {
+        errorCode: f[2],
+        errorDescription: f[3],
+        errorDetails: f[4] ?? {},
+      });
+    });
+  }
+
   /** Dispatch to the right handler set based on configured OCPP version */
   private registerHandlers() {
     if (!this.client) return;
@@ -605,8 +801,10 @@ class OCPPService {
         payload,
         ocppMessageId: ctx.messageId,
       });
-      if (payload.type === "Hard") {
-        this.scheduleReboot();
+      // Hard and Soft both restart the station; Soft first ends sessions
+      // gracefully (SoftReset), Hard with HardReset. Run after the reply.
+      if (payload.type === "Hard" || payload.type === "Soft") {
+        setTimeout(() => this.remoteReset(payload.type as "Hard" | "Soft"), 0);
       }
       return { status: "Accepted" };
     });
@@ -680,7 +878,7 @@ class OCPPService {
       setTimeout(() => {
         if (requestedMessage === "Heartbeat") this.sendHeartbeat();
         else if (requestedMessage === "BootNotification")
-          this.sendBootNotification();
+          this.sendBootNotification("Triggered");
         else if (requestedMessage === "StatusNotification") {
           const st =
             useEmulatorStore.getState().chargers.find((c) => c.id === cid)
@@ -1164,7 +1362,7 @@ class OCPPService {
       });
       setTimeout(() => {
         const msg = payload.requestedMessage;
-        if (msg === "BootNotification") this.sendBootNotification();
+        if (msg === "BootNotification") this.sendBootNotification("Triggered");
         else if (msg === "Heartbeat") this.sendHeartbeat();
         else if (msg === "StatusNotification") {
           const st =
@@ -1371,10 +1569,14 @@ class OCPPService {
         ocppMessageId: ctx.messageId,
       });
       if (payload.type === "Immediate") {
-        setTimeout(() => {
-          this.disconnect();
-          setTimeout(() => this.connect(), 1500);
-        }, 300);
+        setTimeout(() => this.remoteReset("Immediate"), 0);
+        return { status: "Accepted" };
+      }
+      if (payload.type === "OnIdle") {
+        // Busy → reply Scheduled and reboot when the last session ends.
+        const busy = this.activeConnectorIds().length > 0;
+        setTimeout(() => this.resetWhenIdle(), 0);
+        return { status: busy ? "Scheduled" : "Accepted" };
       }
       return { status: "Accepted" };
     });
@@ -1541,7 +1743,8 @@ class OCPPService {
       setTimeout(() => {
         const msg = payload.requestedMessage;
         if (msg === "Heartbeat") this.sendHeartbeat();
-        else if (msg === "BootNotification") this.sendBootNotification201();
+        else if (msg === "BootNotification")
+          this.sendBootNotification201("Triggered");
         else if (msg === "StatusNotification") {
           const ev = useEmulatorStore
             .getState()
@@ -1858,12 +2061,13 @@ class OCPPService {
 
   // ─── OCPP 2.x Outgoing Methods ────────────────────────────────────────────
 
-  async sendBootNotification201() {
+  async sendBootNotification201(reason: BootReason = "PowerUp") {
     if (!this.client) return;
+    this.lastBootReason = reason;
     const { slot, store } = getSlotState(this.chargerId);
     const boot = slot.config.bootNotification;
     const payload = {
-      reason: "PowerUp",
+      reason,
       chargingStation: {
         model: boot.chargePointModel,
         vendorName: boot.chargePointVendor,
@@ -2159,8 +2363,13 @@ class OCPPService {
 
   // ─── Outgoing Commands ─────────────────────────────────────────────────────
 
-  async sendBootNotification() {
+  /**
+   * OCPP 1.6 BootNotification. The 1.6 payload has no reason field; `reason`
+   * is only recorded for the audit log.
+   */
+  async sendBootNotification(reason: BootReason = "PowerUp") {
     if (!this.client) return;
+    this.lastBootReason = reason;
     const { slot, store } = getSlotState(this.chargerId);
     const payload = { ...slot.config.bootNotification };
     const msgId = nanoid(8);
@@ -2777,7 +2986,11 @@ class OCPPService {
           // new firmware is in place.
           if (step.status === "Installing") await this.enterFirmwareInstall();
           await this.sendFirmwareStatus(step.status);
-          if (step.status === "Installed") await this.exitFirmwareInstall();
+          if (step.status === "Installed") {
+            await this.exitFirmwareInstall();
+            // New firmware runs after a verification reboot.
+            this.scheduleReboot("FirmwareUpdate");
+          }
         }, cumulative),
       );
     }
