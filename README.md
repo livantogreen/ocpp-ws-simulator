@@ -80,6 +80,18 @@ npm run dev
 ```
 
 Open [http://localhost:3000](http://localhost:3000).
+The backend (sign-in sessions and the OCPP audit log) is a Go service in [`backend/`](backend). Run it alongside the frontend — the Next.js app proxies `/api/*` to it (`BACKEND_URL`, default `http://localhost:8080`):
+
+```bash
+# terminal 1 — Go API (Go 1.25+)
+cd backend && go run ./cmd/server
+
+# terminal 2 — frontend
+npm run dev
+```
+
+Or run both with `docker compose up --build`.
+
 
 ### Environment Variables
 

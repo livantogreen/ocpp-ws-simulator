@@ -239,76 +239,156 @@ function ProfilesSection() {
    FLEET SPAWN SECTION
    ═══════════════════════════════════════════ */
 
+const MAX_FLEET = 200;
+
+/** Run `fn` for each item, `gapMs` apart, so a CSMS isn't hit all at once. */
+function staggered<T>(items: T[], gapMs: number, fn: (item: T) => unknown) {
+  items.forEach((item, i) => {
+    setTimeout(() => fn(item), i * gapMs);
+  });
+}
+
+/** "ID" or "ID,password" per line; blank lines and # comments ignored. */
+function parseStationList(text: string) {
+  return text
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith("#"))
+    .map((l) => {
+      const [chargePointId, ...rest] = l.split(/[,;\t]/);
+      const password = rest.join(",").trim();
+      return {
+        chargePointId: chargePointId.trim(),
+        password: password || undefined,
+      };
+    })
+    .slice(0, MAX_FLEET);
+}
+
 function FleetSpawnSection() {
-  const { spawnFleet } = useActiveCharger();
+  const { id: templateId, config } = useActiveCharger();
+  const [mode, setMode] = useState<"generate" | "list">("generate");
   const [count, setCount] = useState("5");
   const [prefix, setPrefix] = useState("CP-Fleet");
-  const [endpoint, setEndpoint] = useState("ws://localhost:9000");
-  const [isSpawning, setIsSpawning] = useState(false);
+  const [startAt, setStartAt] = useState("1");
+  const [idList, setIdList] = useState("");
+  const [endpoint, setEndpoint] = useState(config.endpoint);
+  const [gapMs, setGapMs] = useState("500");
+  const [result, setResult] = useState<string | null>(null);
 
-  const handleSpawn = () => {
-    if (isSpawning) return;
-    setIsSpawning(true);
-    const numCount = parseInt(count, 10) || 1;
-    spawnFleet(numCount, endpoint, prefix);
+  const stations =
+    mode === "list"
+      ? parseStationList(idList)
+      : Array.from(
+          {
+            length: Math.min(MAX_FLEET, Math.max(1, parseInt(count, 10) || 1)),
+          },
+          (_, i) => ({
+            chargePointId: `${prefix}-${String((parseInt(startAt, 10) || 1) + i).padStart(2, "0")}`,
+          }),
+        );
 
-    // Auto connect all fleet chargers staggered
-    setTimeout(() => {
-      const store = useEmulatorStore.getState();
-      const newFleet = store.chargers.filter((c) => c.label.startsWith(prefix));
-      newFleet.forEach((c, i) => {
-        setTimeout(() => getService(c.id).connect(), i * 500);
-      });
-      setIsSpawning(false);
-    }, 100);
-  };
-
-  const handleDisconnectAll = () => {
-    const store = useEmulatorStore.getState();
-    const fleet = store.chargers.filter((c) => c.label.startsWith(prefix));
-    fleet.forEach((c) => {
-      getService(c.id).disconnect();
-    });
+  const handleSpawn = (connect: boolean) => {
+    const ids = useEmulatorStore
+      .getState()
+      .spawnFleet({ stations, endpoint: endpoint.trim(), templateId });
+    const skipped = stations.length - ids.length;
+    setResult(
+      `${ids.length} station(s) added${skipped ? `, ${skipped} skipped (id already exists)` : ""}.`,
+    );
+    if (connect) {
+      staggered(ids, Math.max(0, parseInt(gapMs, 10) || 0), (id) =>
+        getService(id).connect(),
+      );
+    }
   };
 
   return (
     <SectionCard
-      title="Fleet Spawn"
+      title="Multi-Station Fleet"
       icon={<Layers className="h-3.5 w-3.5" />}
-      description="Bulk create and connect multiple chargers for load testing"
+      description={`Create many stations that copy this charger's settings (protocol, auth, vendor, connectors) — each with its own Charge Point ID. Up to ${MAX_FLEET}.`}
     >
       <div className="flex flex-col gap-3">
+        <Field label="Station IDs">
+          <OptionSelect
+            aria-label="How to create station IDs"
+            value={mode}
+            onChange={setMode}
+            options={[
+              { value: "generate", label: "Generate (prefix + number)" },
+              {
+                value: "list",
+                label: "Paste list (IDs registered on the CSMS)",
+              },
+            ]}
+          />
+        </Field>
+        {mode === "generate" ? (
+          <div className="grid grid-cols-3 gap-2">
+            <Field
+              label="Count"
+              icon={<Hash className="h-3 w-3" aria-hidden="true" />}
+            >
+              <Input
+                type="number"
+                min="1"
+                max={MAX_FLEET}
+                value={count}
+                onChange={(e) => setCount(e.target.value)}
+                className="h-9 text-t-primary text-xs rounded-lg"
+              />
+            </Field>
+            <Field
+              label="Prefix"
+              icon={<Tag className="h-3 w-3" aria-hidden="true" />}
+            >
+              <Input
+                value={prefix}
+                onChange={(e) => setPrefix(e.target.value)}
+                className="h-9 text-t-primary text-xs rounded-lg"
+              />
+            </Field>
+            <Field label="Start number">
+              <Input
+                type="number"
+                min="0"
+                value={startAt}
+                onChange={(e) => setStartAt(e.target.value)}
+                className="h-9 text-t-primary text-xs rounded-lg"
+              />
+            </Field>
+          </div>
+        ) : (
+          <Field label="One station per line: ID or ID,password (Basic Auth)">
+            <Textarea
+              value={idList}
+              onChange={(e) => setIdList(e.target.value)}
+              placeholder={
+                "LGCHUPDC001\nLGCHUPDC002,secretPass\n# comments are ignored"
+              }
+              className="min-h-28 font-mono text-xs"
+            />
+          </Field>
+        )}
         <div className="grid grid-cols-3 gap-2">
-          <Field
-            label="Count"
-            icon={<Hash className="h-3 w-3" aria-hidden="true" />}
-          >
-            <Input
-              type="number"
-              min="1"
-              max="50"
-              value={count}
-              onChange={(e) => setCount(e.target.value)}
-              className="h-9 text-t-primary text-xs rounded-lg"
-            />
-          </Field>
-          <Field
-            label="Prefix"
-            icon={<Tag className="h-3 w-3" aria-hidden="true" />}
-          >
-            <Input
-              value={prefix}
-              onChange={(e) => setPrefix(e.target.value)}
-              className="h-9 text-t-primary text-xs rounded-lg"
-            />
-          </Field>
           <Field
             label="Target CSMS"
             icon={<Globe className="h-3 w-3" aria-hidden="true" />}
+            className="col-span-2"
           >
             <Input
               value={endpoint}
               onChange={(e) => setEndpoint(e.target.value)}
+              className="h-9 text-t-primary text-xs rounded-lg"
+            />
+          </Field>
+          <Field label="Connect gap (ms)">
+            <Input
+              type="number"
+              min="0"
+              value={gapMs}
+              onChange={(e) => setGapMs(e.target.value)}
               className="h-9 text-t-primary text-xs rounded-lg"
             />
           </Field>
@@ -317,23 +397,152 @@ function FleetSpawnSection() {
           <Button
             variant="soft-success"
             className="flex-1"
-            onClick={handleSpawn}
-            disabled={isSpawning}
+            onClick={() => handleSpawn(true)}
+            disabled={stations.length === 0}
           >
-            <Zap aria-hidden="true" /> Spawn &amp; connect
+            <Zap aria-hidden="true" /> Add {stations.length} &amp; connect
           </Button>
-          <ConfirmAction
-            title={`Disconnect every “${prefix}” charger?`}
-            description="All chargers whose name starts with this prefix drop their CSMS connection. Open transactions stay open on the CSMS side."
-            confirmLabel="Disconnect all"
-            onConfirm={handleDisconnectAll}
-            trigger={
-              <Button variant="soft-danger">
-                <Plug aria-hidden="true" /> Disconnect all
-              </Button>
-            }
-          />
+          <Button
+            variant="soft-brand"
+            onClick={() => handleSpawn(false)}
+            disabled={stations.length === 0}
+          >
+            Add only
+          </Button>
         </div>
+        {result && <p className="text-xs text-t-muted">{result}</p>}
+      </div>
+    </SectionCard>
+  );
+}
+
+/** Bulk actions across every charger in this browser. */
+function FleetControlSection() {
+  const chargers = useEmulatorStore((s) => s.chargers);
+  const [gapMs, setGapMs] = useState("300");
+
+  const total = chargers.length;
+  const connected = chargers.filter((c) => c.runtime.status === "connected");
+  const connecting = chargers.filter(
+    (c) => c.runtime.status === "connecting",
+  ).length;
+  const charging = chargers.reduce(
+    (n, c) =>
+      n +
+      Object.values(c.runtime.connectors).filter((k) => k?.inTransaction)
+        .length,
+    0,
+  );
+  const gap = Math.max(0, parseInt(gapMs, 10) || 0);
+
+  const firstConnector = (c: (typeof chargers)[number]) =>
+    c.runtime.connectors[1];
+
+  const connectAll = () =>
+    staggered(
+      chargers.filter((c) => c.runtime.status === "disconnected"),
+      gap,
+      (c) => getService(c.id).connect(),
+    );
+  const disconnectAll = () =>
+    chargers.forEach((c) => {
+      if (c.runtime.status !== "disconnected") getService(c.id).disconnect();
+    });
+  const startAll = () =>
+    staggered(
+      connected.filter((c) => !firstConnector(c)?.inTransaction),
+      gap,
+      (c) => {
+        const svc = getService(c.id);
+        const conn = firstConnector(c);
+        if (c.config.ocppVersion === "ocpp1.6") svc.startTransaction(1);
+        else svc.startTransaction201(1, conn?.idTag ?? c.config.rfidTag);
+      },
+    );
+  const stopAll = () =>
+    staggered(connected, gap, (c) => {
+      const svc = getService(c.id);
+      for (const k of Object.values(c.runtime.connectors)) {
+        if (!k?.inTransaction) continue;
+        if (c.config.ocppVersion === "ocpp1.6")
+          svc.stopTransaction(k.connectorId);
+        else svc.stopTransaction201(k.connectorId);
+      }
+    });
+  const heartbeatAll = () =>
+    staggered(connected, gap, (c) => getService(c.id).sendHeartbeat());
+
+  return (
+    <SectionCard
+      title="Fleet Control"
+      icon={<Server className="h-3.5 w-3.5" />}
+      description="Run one action on every charger. Actions are spread out by the gap below so the CSMS sees a realistic ramp."
+    >
+      <div className="flex flex-wrap gap-1.5" aria-live="polite">
+        <Badge variant="outline">Total {total}</Badge>
+        <Badge variant="outline" className="text-success">
+          Connected {connected.length}
+        </Badge>
+        {connecting > 0 && (
+          <Badge variant="outline">Connecting {connecting}</Badge>
+        )}
+        <Badge variant="outline" className="text-brand">
+          Charging {charging}
+        </Badge>
+      </div>
+      <Field label="Gap between chargers (ms)">
+        <Input
+          type="number"
+          min="0"
+          value={gapMs}
+          onChange={(e) => setGapMs(e.target.value)}
+          className="h-9 text-t-primary text-xs rounded-lg"
+        />
+      </Field>
+      <div className="grid grid-cols-2 gap-2">
+        <Button
+          variant="soft-success"
+          onClick={connectAll}
+          disabled={total === connected.length}
+        >
+          <Plug aria-hidden="true" /> Connect all
+        </Button>
+        <ConfirmAction
+          title="Disconnect every charger?"
+          description="All chargers drop their CSMS connection. Open transactions stay open on the CSMS side."
+          confirmLabel="Disconnect all"
+          onConfirm={disconnectAll}
+          trigger={
+            <Button
+              variant="soft-danger"
+              disabled={connected.length === 0 && connecting === 0}
+            >
+              <X aria-hidden="true" /> Disconnect all
+            </Button>
+          }
+        />
+        <Button
+          variant="soft-brand"
+          onClick={startAll}
+          disabled={connected.length === 0}
+        >
+          <Play aria-hidden="true" /> Start charging (connector 1)
+        </Button>
+        <Button
+          variant="soft-brand"
+          onClick={stopAll}
+          disabled={charging === 0}
+        >
+          <Square aria-hidden="true" /> Stop all transactions
+        </Button>
+        <Button
+          variant="soft-brand"
+          className="col-span-2"
+          onClick={heartbeatAll}
+          disabled={connected.length === 0}
+        >
+          <Send aria-hidden="true" /> Send Heartbeat from all
+        </Button>
       </div>
     </SectionCard>
   );
@@ -494,8 +703,9 @@ function ConnectionTab() {
       {/* Config Profiles */}
       <ProfilesSection />
 
-      {/* Fleet Spawn */}
+      {/* Multi-station fleet */}
       <FleetSpawnSection />
+      <FleetControlSection />
     </div>
   );
 }

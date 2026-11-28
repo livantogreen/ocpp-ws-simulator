@@ -1,8 +1,8 @@
 import type { Metadata } from "next";
-import { cookies } from "next/headers";
+import { headers } from "next/headers";
 import { EmulatorApp } from "@/components/emulator/EmulatorApp";
 import { JsonLd } from "@/components/seo/JsonLd";
-import { AUTH_COOKIE, hasSession, isAuthEnabled } from "@/lib/auth";
+import { hasSession, isAuthEnabled } from "@/lib/auth";
 import { pageMetadata } from "@/lib/seo";
 import { DEFAULT_DESCRIPTION } from "@/lib/site";
 import {
@@ -29,8 +29,8 @@ export const metadata: Metadata = pageMetadata({
  */
 async function initialAuth() {
   if (!isAuthEnabled()) return undefined;
-  const store = await cookies();
-  return hasSession(store.get(AUTH_COOKIE)?.value) ? "authed" : "login";
+  const header = (await headers()).get("cookie") ?? "";
+  return (await hasSession(header)) ? "authed" : "login";
 }
 
 export default async function Home() {

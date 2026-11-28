@@ -388,7 +388,12 @@ export interface EmulatorStore {
   clearDisplayMessage: (id: string, msgId: number) => void;
 
   // ── Fleet Spawn ──
-  spawnFleet: (count: number, endpoint: string, prefix: string) => void;
+  /** Create one charger per station id, cloned from `templateId`; returns new slot ids. */
+  spawnFleet: (spec: {
+    stations: { chargePointId: string; password?: string }[];
+    endpoint: string;
+    templateId?: string;
+  }) => string[];
 
   // ── Selector helper ──
   getSlot: (id: string) => ChargerSlot | undefined;
@@ -1399,33 +1404,47 @@ export const useEmulatorStore = create<EmulatorStore>()(
         })),
 
       // ── Fleet Spawn ──────────────────────────────────────────────────────
-      spawnFleet: (count, endpoint, prefix) =>
-        set((s) => {
-          const newChargers: ChargerSlot[] = [];
-          for (let i = 0; i < count; i++) {
-            const id = nanoid(6);
-            const label = `${prefix}-${String(i + 1).padStart(2, "0")}`;
-            const config = {
-              ...makeDefaultConfig(s.chargers.length + i + 1),
-              endpoint,
-              chargePointId: label,
-            };
-            newChargers.push({
-              id,
-              label,
-              connectorNames: {},
-              config,
-              savedProfiles: [],
-              runtime: makeDefaultRuntime(config.rfidTag),
-            });
-          }
-          // Fleet chargers open as tabs; ones that don't fit collapse into
-          // the tab strip's overflow menu and the "All chargers" sheet.
-          return {
-            chargers: [...s.chargers, ...newChargers],
-            openTabIds: [...s.openTabIds, ...newChargers.map((c) => c.id)],
+      spawnFleet: ({ stations, endpoint, templateId }) => {
+        const s = get();
+        const template = s.chargers.find((c) => c.id === templateId);
+        // Two slots with one OCPP identity collide on the CSMS, so ids that
+        // already exist here (or repeat in the list) are skipped.
+        const taken = new Set(s.chargers.map((c) => c.config.chargePointId));
+        const newChargers: ChargerSlot[] = [];
+        for (const st of stations) {
+          const cpId = st.chargePointId.trim();
+          if (!cpId || taken.has(cpId)) continue;
+          taken.add(cpId);
+          // Every station copies the template (protocol, auth, vendor,
+          // connectors, simulation) and gets its own identity.
+          const base: EmulatorConfig = template
+            ? JSON.parse(JSON.stringify(template.config))
+            : makeDefaultConfig(s.chargers.length + newChargers.length + 1);
+          const config: EmulatorConfig = {
+            ...base,
+            endpoint: endpoint || base.endpoint,
+            chargePointId: cpId,
+            ...(st.password
+              ? { basicAuthPassword: st.password, securityProfile: 1 as const }
+              : {}),
           };
-        }),
+          newChargers.push({
+            id: nanoid(6),
+            label: cpId,
+            connectorNames: template ? { ...template.connectorNames } : {},
+            config,
+            savedProfiles: [],
+            runtime: makeDefaultRuntime(config.rfidTag),
+          });
+        }
+        // Fleet chargers open as tabs; ones that don't fit collapse into
+        // the tab strip's overflow menu and the "All chargers" sheet.
+        set((cur) => ({
+          chargers: [...cur.chargers, ...newChargers],
+          openTabIds: [...cur.openTabIds, ...newChargers.map((c) => c.id)],
+        }));
+        return newChargers.map((c) => c.id);
+      },
     }),
     {
       name: "ocpp-emulator-storage",

@@ -1,25 +1,20 @@
 services:
-  ocpp-simulator:
+  # Go API: sign-in sessions + OCPP audit log writer.
+  api:
     build:
-      context: .
-      dockerfile: Dockerfile
-      args:
-        NEXT_PUBLIC_ALLOW_AUTH: "${NEXT_PUBLIC_ALLOW_AUTH:-true}"
-    container_name: ocpp-ws-simulator
+      context: ./backend
+    container_name: ocpp-sim-api
     restart: unless-stopped
-    ports:
-      - "${PORT:-3001}:3000"
-    env_file:
-      - path: .env
-        required: false
     environment:
-      - NODE_ENV=production
-      - PORT=3000
-      - HOSTNAME=0.0.0.0
+      - ADDR=:8080
       - ALLOW_AUTH=${ALLOW_AUTH:-true}
       - MASTER_USERNAME=${MASTER_USERNAME:-TESTING@2001}
       - MASTER_PASSWORD=${MASTER_PASSWORD:-TESTING}
-      # OCPP message logging → ocpp_audit_logs (schema: db/ocpp_audit_logs.sql).
+      # Set a long random value in production so sessions survive restarts.
+      - SESSION_SECRET=${SESSION_SECRET:-}
+      - COOKIE_SECURE=${COOKIE_SECURE:-auto}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      # OCPP message logging → ocpp_audit_logs.
       # Off unless DB_LOGGING=true. Inside the container "localhost" is the
       # container itself; host.docker.internal reaches the host's DB.
       - POSTGRES_HOST=${POSTGRES_DOCKER_HOST:-host.docker.internal}
@@ -31,3 +26,34 @@ services:
       - DB_LOGGING=${DB_LOGGING:-false}
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "/server", "-healthcheck"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+  # Next.js frontend; proxies /api/* to the Go API.
+  ocpp-simulator:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_ALLOW_AUTH: "${NEXT_PUBLIC_ALLOW_AUTH:-true}"
+        BACKEND_URL: "http://api:8080"
+    container_name: ocpp-ws-simulator
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "${PORT:-3001}:3000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - HOSTNAME=0.0.0.0
+      - BACKEND_URL=http://api:8080
+      - ALLOW_AUTH=${ALLOW_AUTH:-true}
+      - MASTER_USERNAME=${MASTER_USERNAME:-TESTING@2001}
+      - MASTER_PASSWORD=${MASTER_PASSWORD:-TESTING}

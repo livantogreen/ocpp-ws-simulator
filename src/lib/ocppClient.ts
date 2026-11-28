@@ -71,6 +71,17 @@ class OCPPService {
   private lastBootReason: BootReason = "PowerUp";
   /** Locally assigned ids for transactions started while offline. */
   private nextOfflineTransactionId = -1;
+  /** Retry of a BootNotification the CSMS answered Pending / Rejected. */
+  private bootRetryTimer: Timer | null = null;
+  /** Last BootNotification status from the CSMS (null until answered). */
+  bootStatus: "Accepted" | "Pending" | "Rejected" | null = null;
+  /** Variable monitors set by the CSMS (OCPP 2.x), keyed by monitor id. */
+  private monitors = new Map<number, Record<string, unknown>>();
+  private nextMonitorId = 1;
+  /** requestId of the running 2.x UpdateFirmware (echoed in status reports). */
+  private firmwareRequestId: number | undefined;
+  /** One-off timers (log uploads, ...) cleared on disconnect. */
+  private miscTimers: Timer[] = [];
 
   // ─── Transaction session bookkeeping ──────────────────────────────────────
   // The connector slice in the store is UI state and gets reset on disconnect,
@@ -502,6 +513,33 @@ class OCPPService {
     check();
   }
 
+  /**
+   * Track the BootNotification outcome. Pending / Rejected must not start
+   * normal operation; the station retries after the CSMS-given interval
+   * (OCPP 1.6 §4.2, 2.0.1 B01/B02). A Pending station still answers the
+   * CSMS's configuration calls and a TriggerMessage(BootNotification).
+   */
+  private handleBootResult(status: string, interval: number | undefined) {
+    if (this.bootRetryTimer) clearTimeout(this.bootRetryTimer);
+    this.bootRetryTimer = null;
+    this.bootStatus =
+      status === "Accepted" || status === "Pending" || status === "Rejected"
+        ? status
+        : null;
+    if (status === "Accepted" || !this.client) return;
+    const waitSec = interval && interval > 0 ? interval : 60;
+    this.addSystemLog("BootRetryScheduled", {
+      status,
+      retryInSeconds: waitSec,
+    });
+    this.bootRetryTimer = setTimeout(() => {
+      this.bootRetryTimer = null;
+      if (this.client && this.bootStatus !== "Accepted") {
+        this.sendBoot(this.lastBootReason);
+      }
+    }, waitSec * 1000);
+  }
+
   private addSystemLog(action: string, payload: unknown) {
     useEmulatorStore.getState().addLog(this.chargerId, {
       direction: "System",
@@ -518,6 +556,11 @@ class OCPPService {
     Object.values(this.autoChargeTimers).forEach(clearInterval);
     this.firmwareTimers.forEach(clearTimeout);
     this.firmwareTimers = [];
+    if (this.bootRetryTimer) clearTimeout(this.bootRetryTimer);
+    this.bootRetryTimer = null;
+    this.bootStatus = null;
+    this.miscTimers.forEach(clearTimeout);
+    this.miscTimers = [];
     this.heartbeatTimer = null;
     this.meterTimers = {};
     this.uploadTimer = null;
@@ -1953,14 +1996,267 @@ class OCPPService {
 
     // ── GetLog ──
     this.client.handle("GetLog", (ctx) => {
+      const params = ctx.params as { requestId?: number };
       useEmulatorStore.getState().addLog(cid, {
         direction: "Rx",
         action: "GetLog",
         payload: ctx.params,
         ocppMessageId: ctx.messageId,
       });
+      // N01: report the upload lifecycle after the reply.
+      const requestId = params.requestId;
+      this.miscTimers.push(
+        setTimeout(
+          () => this.sendLogStatusNotification("Uploading", requestId),
+          500,
+        ),
+        setTimeout(
+          () => this.sendLogStatusNotification("Uploaded", requestId),
+          3500,
+        ),
+      );
       return { status: "Accepted", filename: "emulator-log.txt" };
     });
+
+    // ── UpdateFirmware (2.x, L01) ──
+    this.client.handle("UpdateFirmware", (ctx) => {
+      const params = ctx.params as {
+        requestId: number;
+        firmware?: { retrieveDateTime?: string };
+      };
+      useEmulatorStore.getState().addLog(cid, {
+        direction: "Rx",
+        action: "UpdateFirmware",
+        payload: params,
+        ocppMessageId: ctx.messageId,
+      });
+      this.firmwareRequestId = params.requestId;
+      const at = Date.parse(params.firmware?.retrieveDateTime ?? "");
+      const startDelay = Number.isNaN(at) ? 0 : Math.max(0, at - Date.now());
+      this.runFirmwareSequence(
+        [
+          { status: "Downloading", delay: 500 },
+          { status: "Downloaded", delay: 3000 },
+          { status: "SignatureVerified", delay: 1000 },
+          { status: "Installing", delay: 2000 },
+          { status: "Installed", delay: 3000 },
+        ],
+        startDelay,
+      );
+      return { status: "Accepted" };
+    });
+
+    // ── GetBaseReport / GetReport (B07/B08) → NotifyReport ──
+    this.client.handle("GetBaseReport", (ctx) => {
+      const params = ctx.params as { requestId: number; reportBase: string };
+      useEmulatorStore.getState().addLog(cid, {
+        direction: "Rx",
+        action: "GetBaseReport",
+        payload: params,
+        ocppMessageId: ctx.messageId,
+      });
+      const vars = this.deviceModel();
+      const rows =
+        params.reportBase === "ConfigurationInventory"
+          ? vars.filter((v) => v.mutability === "ReadWrite")
+          : vars;
+      if (rows.length === 0) return { status: "EmptyResultSet" };
+      setTimeout(() => this.sendNotifyReport(params.requestId, rows), 100);
+      return { status: "Accepted" };
+    });
+
+    this.client.handle("GetReport", (ctx) => {
+      const params = ctx.params as {
+        requestId: number;
+        componentVariable?: {
+          component: { name: string };
+          variable?: { name: string };
+        }[];
+      };
+      useEmulatorStore.getState().addLog(cid, {
+        direction: "Rx",
+        action: "GetReport",
+        payload: params,
+        ocppMessageId: ctx.messageId,
+      });
+      const filter = params.componentVariable;
+      const rows = this.deviceModel().filter(
+        (v) =>
+          !filter?.length ||
+          filter.some(
+            (f) =>
+              f.component.name === v.component &&
+              (!f.variable || f.variable.name === v.variable),
+          ),
+      );
+      if (rows.length === 0) return { status: "EmptyResultSet" };
+      setTimeout(() => this.sendNotifyReport(params.requestId, rows), 100);
+      return { status: "Accepted" };
+    });
+
+    // ── GetTransactionStatus (E14) ──
+    this.client.handle("GetTransactionStatus", (ctx) => {
+      const params = ctx.params as { transactionId?: string };
+      const s = useEmulatorStore.getState();
+      s.addLog(cid, {
+        direction: "Rx",
+        action: "GetTransactionStatus",
+        payload: params,
+        ocppMessageId: ctx.messageId,
+      });
+      const queued = (s.getSlot(cid)?.runtime.offlineQueue.length ?? 0) > 0;
+      if (!params.transactionId) return { messagesInQueue: queued };
+      const ongoing = this.resolveTransaction(params.transactionId) !== null;
+      return { messagesInQueue: queued, ongoingIndicator: ongoing };
+    });
+
+    // ── SetNetworkProfile (B09) ──
+    this.client.handle("SetNetworkProfile", (ctx) => {
+      useEmulatorStore.getState().addLog(cid, {
+        direction: "Rx",
+        action: "SetNetworkProfile",
+        payload: ctx.params,
+        ocppMessageId: ctx.messageId,
+      });
+      return { status: "Accepted" };
+    });
+
+    // ── CustomerInformation (N09) → NotifyCustomerInformation ──
+    this.client.handle("CustomerInformation", (ctx) => {
+      const params = ctx.params as {
+        requestId: number;
+        report: boolean;
+        clear: boolean;
+        idToken?: { idToken: string };
+        customerIdentifier?: string;
+      };
+      useEmulatorStore.getState().addLog(cid, {
+        direction: "Rx",
+        action: "CustomerInformation",
+        payload: params,
+        ocppMessageId: ctx.messageId,
+      });
+      if (params.report) {
+        const who =
+          params.idToken?.idToken ?? params.customerIdentifier ?? "unknown";
+        setTimeout(
+          () =>
+            this.sendNotify("NotifyCustomerInformation", {
+              data: `No stored customer data for ${who}`,
+              seqNo: 0,
+              generatedAt: new Date().toISOString(),
+              requestId: params.requestId,
+              tbc: false,
+            }),
+          100,
+        );
+      }
+      return { status: "Accepted" };
+    });
+
+    // ── Monitoring (N02–N06) ──
+    this.client.handle("SetVariableMonitoring", (ctx) => {
+      const params = ctx.params as {
+        setMonitoringData: {
+          id?: number;
+          value: number;
+          type: string;
+          severity: number;
+          transaction?: boolean;
+          component: { name: string };
+          variable: { name: string };
+        }[];
+      };
+      useEmulatorStore.getState().addLog(cid, {
+        direction: "Rx",
+        action: "SetVariableMonitoring",
+        payload: params,
+        ocppMessageId: ctx.messageId,
+      });
+      const known = this.deviceModel();
+      const setMonitoringResult = params.setMonitoringData.map((m) => {
+        const exists = known.some(
+          (v) =>
+            v.component === m.component.name && v.variable === m.variable.name,
+        );
+        const id = m.id ?? this.nextMonitorId++;
+        if (exists) this.monitors.set(id, { ...m, id });
+        return {
+          id: exists ? id : undefined,
+          status: exists ? "Accepted" : "UnknownVariable",
+          type: m.type,
+          severity: m.severity,
+          component: m.component,
+          variable: m.variable,
+        };
+      });
+      // Typed response enums are narrower than the plain strings built here.
+      return { setMonitoringResult } as never;
+    });
+
+    this.client.handle("ClearVariableMonitoring", (ctx) => {
+      const params = ctx.params as { id: number[] };
+      useEmulatorStore.getState().addLog(cid, {
+        direction: "Rx",
+        action: "ClearVariableMonitoring",
+        payload: params,
+        ocppMessageId: ctx.messageId,
+      });
+      return {
+        clearMonitoringResult: params.id.map((id) => ({
+          id,
+          status: this.monitors.delete(id) ? "Accepted" : "NotFound",
+        })),
+      };
+    });
+
+    this.client.handle("GetMonitoringReport", (ctx) => {
+      const params = ctx.params as { requestId: number };
+      useEmulatorStore.getState().addLog(cid, {
+        direction: "Rx",
+        action: "GetMonitoringReport",
+        payload: params,
+        ocppMessageId: ctx.messageId,
+      });
+      if (this.monitors.size === 0) return { status: "EmptyResultSet" };
+      const monitor = [...this.monitors.values()].map((m) => ({
+        component: m.component,
+        variable: m.variable,
+        variableMonitoring: [
+          {
+            id: m.id,
+            transaction: m.transaction ?? false,
+            value: m.value,
+            type: m.type,
+            severity: m.severity,
+          },
+        ],
+      }));
+      setTimeout(
+        () =>
+          this.sendNotify("NotifyMonitoringReport", {
+            requestId: params.requestId,
+            seqNo: 0,
+            generatedAt: new Date().toISOString(),
+            tbc: false,
+            monitor,
+          }),
+        100,
+      );
+      return { status: "Accepted" };
+    });
+
+    for (const action of ["SetMonitoringBase", "SetMonitoringLevel"]) {
+      this.client.handle(action, (ctx) => {
+        useEmulatorStore.getState().addLog(cid, {
+          direction: "Rx",
+          action,
+          payload: ctx.params,
+          ocppMessageId: ctx.messageId,
+        });
+        return { status: "Accepted" };
+      });
+    }
 
     // ── InstallCertificate (simulated) ──
     this.client.handle("InstallCertificate", (ctx) => {
@@ -2023,40 +2319,159 @@ class OCPPService {
       return {};
     });
 
-    // ── DisplayMessage ──
-    this.client.handle("DisplayMessage", (ctx) => {
+    // ── SetDisplayMessage (O01) ──
+    this.client.handle("SetDisplayMessage", (ctx) => {
       const params = ctx.params as {
-        id?: number;
-        priority?: string;
-        message?: { content?: string };
+        message: {
+          id: number;
+          priority: string;
+          message: { content?: string };
+        };
       };
       useEmulatorStore.getState().addLog(cid, {
         direction: "Rx",
-        action: "DisplayMessage",
+        action: "SetDisplayMessage",
         payload: params,
         ocppMessageId: ctx.messageId,
       });
+      const m = params.message;
+      if (!m) return { status: "Rejected" };
+      // A message with an existing id replaces it (O01.FR.01).
+      useEmulatorStore.getState().clearDisplayMessage(cid, m.id);
       useEmulatorStore.getState().addDisplayMessage(cid, {
-        id: params.id || Date.now(),
-        priority: params.priority || "Normal",
-        message: params.message?.content || JSON.stringify(params.message),
+        id: m.id ?? Date.now(),
+        priority: m.priority || "NormalCycle",
+        message: m.message?.content ?? "",
         timestamp: Date.now(),
       });
+      return { status: "Accepted" };
+    });
+
+    // ── GetDisplayMessages (O03) → NotifyDisplayMessages ──
+    this.client.handle("GetDisplayMessages", (ctx) => {
+      const params = ctx.params as {
+        requestId: number;
+        id?: number[];
+        priority?: string;
+      };
+      const s = useEmulatorStore.getState();
+      s.addLog(cid, {
+        direction: "Rx",
+        action: "GetDisplayMessages",
+        payload: params,
+        ocppMessageId: ctx.messageId,
+      });
+      const all = s.getSlot(cid)?.runtime.displayMessages ?? [];
+      const found = all.filter(
+        (m) =>
+          (!params.id?.length || params.id.includes(m.id)) &&
+          (!params.priority || params.priority === m.priority),
+      );
+      if (found.length === 0) return { status: "Unknown" };
+      setTimeout(
+        () =>
+          this.sendNotify("NotifyDisplayMessages", {
+            requestId: params.requestId,
+            tbc: false,
+            messageInfo: found.map((m) => ({
+              id: m.id,
+              priority: m.priority,
+              message: { format: "UTF8", content: m.message },
+            })),
+          }),
+        100,
+      );
       return { status: "Accepted" };
     });
 
     // ── ClearDisplayMessage ──
     this.client.handle("ClearDisplayMessage", (ctx) => {
       const params = ctx.params as { id: number };
-      useEmulatorStore.getState().addLog(cid, {
+      const s = useEmulatorStore.getState();
+      s.addLog(cid, {
         direction: "Rx",
         action: "ClearDisplayMessage",
         payload: params,
         ocppMessageId: ctx.messageId,
       });
-      useEmulatorStore.getState().clearDisplayMessage(cid, params.id);
+      const exists = (s.getSlot(cid)?.runtime.displayMessages ?? []).some(
+        (m) => m.id === params.id,
+      );
+      if (!exists) return { status: "Unknown" };
+      s.clearDisplayMessage(cid, params.id);
       return { status: "Accepted" };
     });
+  }
+
+  /** The station's 2.x device model (what GetVariables answers from). */
+  private deviceModel() {
+    return (
+      useEmulatorStore.getState().getSlot(this.chargerId)?.runtime
+        .deviceModel ?? []
+    );
+  }
+
+  /** Send a CS → CSMS notification and log both directions. */
+  private async sendNotify(action: string, payload: Record<string, unknown>) {
+    if (!this.client) return;
+    const s = useEmulatorStore.getState();
+    const msgId = nanoid(8);
+    s.addLog(this.chargerId, {
+      direction: "Tx",
+      action,
+      payload,
+      ocppMessageId: msgId,
+    });
+    try {
+      const res = await this.sendCall(action, payload);
+      s.addLog(this.chargerId, {
+        direction: "Rx",
+        action: `${action}Conf`,
+        payload: res,
+        ocppMessageId: msgId,
+      });
+    } catch (err) {
+      s.addLog(this.chargerId, {
+        direction: "Error",
+        action,
+        payload: { message: String(err) },
+        ocppMessageId: msgId,
+      });
+    }
+  }
+
+  /** NotifyReport in chunks (tbc=true on all but the last), B07. */
+  private async sendNotifyReport(
+    requestId: number,
+    rows: {
+      component: string;
+      variable: string;
+      value: string;
+      mutability: string;
+    }[],
+  ) {
+    const CHUNK = 50;
+    const generatedAt = new Date().toISOString();
+    for (let i = 0, seqNo = 0; i < rows.length; i += CHUNK, seqNo++) {
+      const part = rows.slice(i, i + CHUNK);
+      await this.sendNotify("NotifyReport", {
+        requestId,
+        generatedAt,
+        seqNo,
+        tbc: i + CHUNK < rows.length,
+        reportData: part.map((v) => ({
+          component: { name: v.component },
+          variable: { name: v.variable },
+          variableAttribute: [
+            { type: "Actual", value: v.value, mutability: v.mutability },
+          ],
+          variableCharacteristics: {
+            dataType: "string",
+            supportsMonitoring: true,
+          },
+        })),
+      });
+    }
   }
 
   // ─── OCPP 2.x Outgoing Methods ────────────────────────────────────────────
@@ -2113,6 +2528,7 @@ class OCPPService {
         payload: res,
         ocppMessageId: msgId,
       });
+      this.handleBootResult(res.status, res.interval);
       if (res.status === "Accepted") {
         const interval = res.interval ?? 300;
         store.setDeviceVariable(
@@ -2390,6 +2806,7 @@ class OCPPService {
         payload: res,
         ocppMessageId: msgId,
       });
+      this.handleBootResult(res.status, res.interval);
       if (res.status === "Accepted") {
         const interval = res.interval ?? 300;
         store.updateStationConfigKey(
@@ -3029,7 +3446,14 @@ class OCPPService {
   async sendFirmwareStatus(status: string) {
     if (!this.client) return;
     const s = useEmulatorStore.getState();
-    const payload = { status };
+    const payload: Record<string, unknown> = { status };
+    // 2.x correlates status reports with the UpdateFirmware requestId (L01).
+    if (
+      this.firmwareRequestId !== undefined &&
+      s.getSlot(this.chargerId)?.config.ocppVersion !== "ocpp1.6"
+    ) {
+      payload.requestId = this.firmwareRequestId;
+    }
     const msgId = nanoid(8);
     s.addLog(this.chargerId, {
       direction: "Tx",
